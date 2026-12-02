@@ -1,0 +1,82 @@
+# ==============================================================================
+# STRICT LOCAL-ONLY / SENSITIVE FILES — NEVER COMMIT TO GIT
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+secrets/
+credentials/
+*credential*.json
+*service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.crt
+
+# ==============================================================================
+# RUNTIME DATA, LOGS, CHECKPOINTS & GENERATED EXPORTS
+# ==============================================================================
+*.log
+*.db
+*.pid
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Generated Power BI CSV exports (keep folder & tracked sample fixtures only)
+data/exports/*
+!data/exports/.gitkeep
+!data/exports/samples/
+data/exports/samples/*
+!data/exports/samples/.gitkeep
+!data/exports/samples/sample_valid_transactions.csv
+!data/exports/samples/sample_analytics_transactions.csv
+
+data/local/
+*.local.*
+tmp/
+temp/
+
+# Large deliverables (submit via Moodle zip, NOT Git)
+*.zip
+*.rar
+*.7z
+*.mp4
+*.mkv
+*.mov
+*.avi
+
+# ==============================================================================
+# PYTHON, IDE, POWER BI TEMP & OS JUNK
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+*.pbix.bak
+*.pbit.bak
+*.tmp
+
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.gemini/
+.claude/
+
+.DS_Store
+Thumbs.db
+desktop.ini

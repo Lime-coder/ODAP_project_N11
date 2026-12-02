@@ -1,0 +1,6 @@
+# Host Python dependencies (for kafka_producer, exchange_rate, and verification scripts)
+kafka-python-ng==2.2.3
+requests==2.32.3
+beautifulsoup4==4.12.3
+lxml==5.3.0
+python-dotenv==1.0.1

@@ -1,0 +1,4 @@
+# Enforce LF line endings across Windows/Linux/Docker so container scripts never break with CRLF
+* text=auto eol=lf
+*.bat text eol=crlf
+*.pbix binary
