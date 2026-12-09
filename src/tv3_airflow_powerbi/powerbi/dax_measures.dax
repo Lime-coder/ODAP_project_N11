@@ -1,0 +1,188 @@
+// =============================================================================
+// ODAP Project N11 (TV3) — DAX Calculated Table & Measures for Power BI
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 0. CALCULATED CALENDAR TABLE (Modeling -> New Table)
+//    IMPORTANT AFTER CREATING THIS TABLE:
+//      1. Click column `dim_calendar[Date]` -> Column tools -> Data type: `Date`
+//         (DAX CALENDAR() defaults to `Date/Time` 12:00:00 AM; changing to `Date`
+//          matches the `Date` type of the 3 transaction tables & cleans up slicers).
+//      2. Table tools -> Mark as date table -> select `Date`.
+//      3. In Model View, delete any auto-detected relationships between fact tables
+//         (e.g. `amount_usd` / `amount_vnd`), and keep ONLY these 4 Single (1 -> *) links:
+//           dim_calendar[Date] (1) ---> (*) valid_transactions[transaction_date]
+//           dim_calendar[Date] (1) ---> (*) daily_merchant_summary[transaction_date]
+//           dim_calendar[Date] (1) ---> (*) analytics_transactions[transaction_date]
+//           dim_mcc[mcc]       (1) ---> (*) analytics_transactions[mcc]
+// -----------------------------------------------------------------------------
+dim_calendar =
+VAR _MinAnalytics = MIN ( analytics_transactions[transaction_date] )
+VAR _MinValid     = MIN ( valid_transactions[transaction_date] )
+VAR _MaxAnalytics = MAX ( analytics_transactions[transaction_date] )
+VAR _MaxValid     = MAX ( valid_transactions[transaction_date] )
+VAR _StartDate    = IF ( ISBLANK ( _MinValid ), _MinAnalytics, MIN ( _MinAnalytics, _MinValid ) )
+VAR _EndDate      = IF ( ISBLANK ( _MaxValid ), _MaxAnalytics, MAX ( _MaxAnalytics, _MaxValid ) )
+RETURN
+ADDCOLUMNS (
+    CALENDAR ( _StartDate, _EndDate ),
+    "Year", YEAR ( [Date] ),
+    "Month", MONTH ( [Date] ),
+    "Month Name", "Tháng " & FORMAT ( [Date], "MM" ),
+    "Day", DAY ( [Date] ),
+    "Year-Month", FORMAT ( [Date], "YYYY-MM" ),
+    "Weekday Num", WEEKDAY ( [Date], 2 ),
+    "Is Weekend", IF ( WEEKDAY ( [Date], 2 ) >= 6, 1, 0 )
+)
+
+
+// =============================================================================
+// PAGE 1 MEASURES — MỤC II ĐỀ BÀI (HỢP LỆ THEO MERCHANT & NGÀY/THÁNG/NĂM)
+// =============================================================================
+
+Valid Tx Count =
+COUNTROWS ( valid_transactions )
+
+Valid Total Amount (VND) =
+SUM ( valid_transactions[amount_vnd] )
+
+Valid Total Amount (USD) =
+SUM ( valid_transactions[amount_usd] )
+
+Valid Avg Ticket (VND) =
+DIVIDE ( [Valid Total Amount (VND)], [Valid Tx Count], 0 )
+
+Active Merchants (Valid) =
+DISTINCTCOUNT ( valid_transactions[merchant_name] )
+
+Latest VCB Exchange Rate =
+MAX ( valid_transactions[exchange_rate] )
+
+// Optional summary-table equivalents when binding visuals directly to daily_merchant_summary
+Summary Tx Count =
+SUM ( daily_merchant_summary[transaction_count] )
+
+Summary Total Amount (VND) =
+SUM ( daily_merchant_summary[total_amount_vnd] )
+
+
+// =============================================================================
+// PAGES 2 & 3 MEASURES — 10 CÂU HỎI PHÂN TÍCH (*) TRÊN analytics_transactions
+// =============================================================================
+
+Total Tx (All) =
+COUNTROWS ( analytics_transactions )
+
+Total Amount (USD All) =
+SUM ( analytics_transactions[amount_usd] )
+
+Total Amount (VND All) =
+SUM ( analytics_transactions[amount_vnd] )
+
+Avg Tx Value (USD) =
+AVERAGE ( analytics_transactions[amount_usd] )
+
+// --- Fraud Metrics (#1, #4, #7, #9) ---
+Fraud Tx Count =
+CALCULATE (
+    COUNTROWS ( analytics_transactions ),
+    analytics_transactions[is_fraud] = "Yes"
+)
+
+Fraud Amount (USD) =
+CALCULATE (
+    SUM ( analytics_transactions[amount_usd] ),
+    analytics_transactions[is_fraud] = "Yes"
+)
+
+Fraud Amount (VND) =
+CALCULATE (
+    SUM ( analytics_transactions[amount_vnd] ),
+    analytics_transactions[is_fraud] = "Yes"
+)
+
+Fraud Rate (%) =
+DIVIDE ( [Fraud Tx Count], [Total Tx (All)], 0 )
+
+Overall Baseline Fraud Rate (%) =
+CALCULATE (
+    [Fraud Rate (%)],
+    ALL ( analytics_transactions ),
+    ALL ( dim_calendar ),
+    ALL ( dim_mcc )
+)
+
+Fraud Lift vs Baseline =
+DIVIDE ( [Fraud Rate (%)], [Overall Baseline Fraud Rate (%)], 0 )
+
+// --- Error Metrics (#9) ---
+Error Tx Count =
+SUM ( analytics_transactions[has_error] )
+
+Error Rate (%) =
+DIVIDE ( [Error Tx Count], [Total Tx (All)], 0 )
+
+Overall Baseline Error Rate (%) =
+CALCULATE (
+    [Error Rate (%)],
+    ALL ( analytics_transactions ),
+    ALL ( dim_calendar ),
+    ALL ( dim_mcc )
+)
+
+Above Avg Fraud or Error Flag =
+IF (
+    [Fraud Rate (%)] > [Overall Baseline Fraud Rate (%)]
+        || [Error Rate (%)] > [Overall Baseline Error Rate (%)],
+    "Cao hơn TB",
+    "Bình thường"
+)
+
+// --- Rapid Consecutive Transactions (#5) ---
+Rapid Consecutive Tx (<= 5 min) =
+CALCULATE (
+    COUNTROWS ( analytics_transactions ),
+    NOT ISBLANK ( analytics_transactions[minutes_since_prev_tx] ),
+    analytics_transactions[minutes_since_prev_tx] <= 5
+)
+
+Rapid Consecutive Tx (<= 10 min) =
+CALCULATE (
+    COUNTROWS ( analytics_transactions ),
+    NOT ISBLANK ( analytics_transactions[minutes_since_prev_tx] ),
+    analytics_transactions[minutes_since_prev_tx] <= 10
+)
+
+Rapid Cross-City Burst (<= 10 min) =
+CALCULATE (
+    COUNTROWS ( analytics_transactions ),
+    NOT ISBLANK ( analytics_transactions[minutes_since_prev_tx] ),
+    analytics_transactions[minutes_since_prev_tx] <= 10,
+    analytics_transactions[merchant_city] <> analytics_transactions[prev_city]
+)
+
+// --- High-Value Transactions (#6) ---
+High Value Tx (>= $500) =
+CALCULATE (
+    COUNTROWS ( analytics_transactions ),
+    analytics_transactions[amount_usd] >= 500
+)
+
+High Value Amount USD (>= $500) =
+CALCULATE (
+    SUM ( analytics_transactions[amount_usd] ),
+    analytics_transactions[amount_usd] >= 500
+)
+
+// --- Weekday vs Weekend Normalized Metrics (#8) ---
+Active Days Count =
+DISTINCTCOUNT ( analytics_transactions[transaction_date] )
+
+Normalized Tx per Active Day =
+DIVIDE ( [Total Tx (All)], [Active Days Count], 0 )
+
+Normalized Spend USD per Active Day =
+DIVIDE ( [Total Amount (USD All)], [Active Days Count], 0 )
+
+Normalized Spend VND per Active Day =
+DIVIDE ( [Total Amount (VND All)], [Active Days Count], 0 )
