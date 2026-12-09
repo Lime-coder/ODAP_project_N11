@@ -1,36 +1,399 @@
 """
-TV2 Module — PySpark Structured Streaming Processor (STUB).
+TV2 Module — PySpark Structured Streaming Processor (Kafka -> HDFS).
 
 BRANCH: feat/tv2-spark
 OWNER:  TV2
 
 Chạy trong container `odap-spark` (Windows PowerShell 1 dòng):
     docker exec -it odap-spark /opt/spark/bin/spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 /workspace/src/tv2_spark/stream_processor.py
+
+Chức năng chính:
+  1. Đọc luồng giao dịch JSON từ Kafka topic `KAFKA_TOPIC` (broker `KAFKA_BOOTSTRAP_INTERNAL`).
+  2. Lấy tỷ giá USD -> VND theo ngày thông qua `tv1_ingestion.vcb_rate.get_usd_to_vnd_rate()`
+     với cache theo ngày trong driver (tuyệt đối không gọi HTTP trên từng dòng).
+  3. Chuẩn hóa dữ liệu đúng hợp đồng `shared.contracts`:
+     - `credit_card`: `User<user>_Card<card>`
+     - `transaction_date`: `dd/mm/yyyy`, `transaction_time`: `hh:mm:ss`
+     - `amount_usd`: bỏ ký tự `$` (an toàn với số âm hoàn tiền), `amount_vnd`: `round(amount_usd * exchange_rate, 2)`
+     - Tính đầy đủ các cột phân tích (`hour`, `day_of_week`, `is_weekend`, `has_error`, ...).
+  4. Ghi song song 2 nhánh CSV (`header=true`) xuống HDFS kèm checkpoint riêng:
+     - `HDFS_VALID_STREAM_DIR`: lọc bỏ `is_fraud == "Yes"`, đúng `VALID_COLUMNS`.
+     - `HDFS_ANALYTICS_STREAM_DIR`: giữ toàn bộ (cả Fraud & Errors), đúng `ANALYTICS_COLUMNS`.
+  5. Cảnh báo tức thời trên console khi phát hiện giao dịch Fraud hoặc chuỗi giao dịch liên tiếp
+     trong thời gian ngắn trên cùng một thẻ (phục vụ câu hỏi phân tích #5).
 """
 
 from __future__ import annotations
 
+import argparse
+from collections import defaultdict, deque
+from datetime import date, datetime, timedelta
+from typing import Deque
+
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import StringType, StructField, StructType
+
 from shared.contracts import (
     ANALYTICS_COLUMNS,
+    FRAUD_NO_VALUE,
+    FRAUD_YES_VALUE,
     HDFS_ANALYTICS_STREAM_DIR,
+    HDFS_CHECKPOINT_ANALYTICS_DIR,
+    HDFS_CHECKPOINT_VALID_DIR,
     HDFS_DEFAULT_FS,
     HDFS_VALID_STREAM_DIR,
     KAFKA_BOOTSTRAP_INTERNAL,
+    KAFKA_MESSAGE_FIELDS,
     KAFKA_TOPIC,
     VALID_COLUMNS,
 )
 from tv1_ingestion.vcb_rate import get_usd_to_vnd_rate
 
 
-def main() -> None:
-    fx = get_usd_to_vnd_rate()
-    raise NotImplementedError(
-        "TV2 TODO: cài đặt job PySpark Structured Streaming.\n"
-        f"  Kafka:     {KAFKA_BOOTSTRAP_INTERNAL} / {KAFKA_TOPIC}\n"
-        f"  HDFS:      {HDFS_DEFAULT_FS}{HDFS_VALID_STREAM_DIR} ({len(VALID_COLUMNS)} cols)\n"
-        f"             {HDFS_DEFAULT_FS}{HDFS_ANALYTICS_STREAM_DIR} ({len(ANALYTICS_COLUMNS)} cols)\n"
-        f"  FX sample: {fx}"
+class DailyFXCache:
+    """Cache tỷ giá USD -> VND theo ngày trong driver để tránh gọi HTTP lặp lại."""
+
+    def __init__(self) -> None:
+        self._cached_day: date | None = None
+        self._cached_fx: dict | None = None
+
+    def get(self) -> dict:
+        today = date.today()
+        if self._cached_fx is None or self._cached_day != today:
+            self._cached_fx = get_usd_to_vnd_rate()
+            self._cached_day = today
+            print(
+                f"[FX] Loaded USD->VND rate for {today.isoformat()}: "
+                f"{self._cached_fx['rate']} (source={self._cached_fx['source']}, "
+                f"fetched_at={self._cached_fx['fetched_at']})",
+                flush=True,
+            )
+        return self._cached_fx
+
+
+class BurstTransactionTracker:
+    """
+    Theo dõi chuỗi giao dịch liên tiếp trong thời gian ngắn theo từng thẻ (`credit_card`)
+    nhằm phát hiện bất thường theo thời gian thực (phục vụ câu hỏi phân tích #5).
+    """
+
+    def __init__(self, threshold: int = 3, window_minutes: int = 15) -> None:
+        self.threshold = threshold
+        self.window = timedelta(minutes=window_minutes)
+        self._history: dict[str, Deque[datetime]] = defaultdict(deque)
+
+    def record_and_check(self, credit_card: str, tx_dt: datetime) -> tuple[bool, int]:
+        bucket = self._history[credit_card]
+        bucket.append(tx_dt)
+
+        # Giữ lịch sử theo thứ tự thời gian sự kiện để tính cửa sổ trượt chính xác
+        if len(bucket) > 1 and bucket[-1] < bucket[-2]:
+            sorted_items = sorted(bucket)
+            bucket.clear()
+            bucket.extend(sorted_items)
+
+        cutoff = tx_dt - self.window
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+
+        count = len(bucket)
+        return count >= self.threshold, count
+
+
+def build_kafka_payload_schema() -> StructType:
+    """
+    Xây dựng schema JSON đầu vào từ `KAFKA_MESSAGE_FIELDS`.
+    Đọc tất cả trường dưới dạng StringType để tương thích cả JSON số (`0`, `2002`)
+    lẫn JSON chuỗi (`"0"`, `"2002"`), sau đó mới ép kiểu rõ ràng.
+    """
+    return StructType([StructField(field, StringType(), nullable=True) for field in KAFKA_MESSAGE_FIELDS])
+
+
+def build_spark_session(app_name: str = "ODAP-N11-CreditCard-Streaming") -> SparkSession:
+    spark = (
+        SparkSession.builder.appName(app_name)
+        .config("spark.hadoop.fs.defaultFS", HDFS_DEFAULT_FS)
+        .config("spark.sql.shuffle.partitions", "2")
+        .getOrCreate()
     )
+    spark.sparkContext.setLogLevel("WARN")
+    return spark
+
+
+def transform_transactions(parsed_df: DataFrame, exchange_rate: float) -> DataFrame:
+    """
+    Chuẩn hóa dữ liệu thô từ Kafka thành đầy đủ các cột của `ANALYTICS_COLUMNS`
+    (bao gồm toàn bộ 8 cột đầu tiên của `VALID_COLUMNS`).
+    """
+    user_str = F.trim(F.col("user"))
+    card_str = F.trim(F.col("card"))
+    year_int = F.trim(F.col("year")).cast("int")
+    month_int = F.trim(F.col("month")).cast("int")
+    day_int = F.trim(F.col("day")).cast("int")
+
+    tx_date = F.make_date(year_int, month_int, day_int)
+    dow_num = F.dayofweek(tx_date)  # Spark: 1=Sun, 2=Mon, ..., 7=Sat (locale-independent)
+    day_of_week = (
+        F.when(dow_num == 1, F.lit("Sun"))
+        .when(dow_num == 2, F.lit("Mon"))
+        .when(dow_num == 3, F.lit("Tue"))
+        .when(dow_num == 4, F.lit("Wed"))
+        .when(dow_num == 5, F.lit("Thu"))
+        .when(dow_num == 6, F.lit("Fri"))
+        .when(dow_num == 7, F.lit("Sat"))
+        .otherwise(F.lit(""))
+    )
+    is_weekend = F.when(dow_num.isin(1, 7), F.lit(1)).otherwise(F.lit(0))
+
+    # Chuẩn hóa thời gian `HH:MM` hoặc `H:MM` hoặc `HH:MM:SS` -> `hh:mm:ss`
+    time_parts = F.split(F.trim(F.col("time")), ":")
+    hour_int = F.element_at(time_parts, 1).cast("int")
+    minute_str = F.lpad(F.coalesce(F.element_at(time_parts, 2), F.lit("00")), 2, "0")
+    second_str = F.lpad(F.coalesce(F.element_at(time_parts, 3), F.lit("00")), 2, "0")
+    transaction_time = F.concat_ws(
+        ":",
+        F.lpad(hour_int.cast("string"), 2, "0"),
+        minute_str,
+        second_str,
+    )
+
+    # Làm sạch số tiền USD (hỗ trợ cả giao dịch hoàn tiền âm như "$-77.00")
+    amount_usd = F.regexp_replace(F.trim(F.col("amount")), r"[\$,\s]", "").cast("double")
+    rate_col = F.lit(float(exchange_rate)).cast("double")
+    amount_vnd = F.round(amount_usd * rate_col, 2)
+
+    errors_clean = F.coalesce(F.trim(F.col("errors")), F.lit(""))
+    has_error = F.when(F.length(errors_clean) > 0, F.lit(1)).otherwise(F.lit(0))
+    is_fraud_clean = F.when(
+        F.length(F.trim(F.coalesce(F.col("is_fraud"), F.lit("")))) > 0,
+        F.trim(F.col("is_fraud")),
+    ).otherwise(F.lit(FRAUD_NO_VALUE))
+
+    return (
+        parsed_df.filter(tx_date.isNotNull() & amount_usd.isNotNull() & hour_int.isNotNull())
+        .select(
+            F.concat(F.lit("User"), user_str, F.lit("_Card"), card_str).alias("credit_card"),
+            F.date_format(tx_date, "dd/MM/yyyy").alias("transaction_date"),
+            transaction_time.alias("transaction_time"),
+            F.coalesce(F.trim(F.col("merchant_name")), F.lit("")).alias("merchant_name"),
+            F.coalesce(F.trim(F.col("merchant_city")), F.lit("")).alias("merchant_city"),
+            amount_usd.alias("amount_usd"),
+            rate_col.alias("exchange_rate"),
+            amount_vnd.alias("amount_vnd"),
+            user_str.cast("int").alias("user_id"),
+            card_str.cast("int").alias("card_id"),
+            year_int.alias("year"),
+            month_int.alias("month"),
+            day_int.alias("day"),
+            hour_int.alias("hour"),
+            day_of_week.alias("day_of_week"),
+            is_weekend.alias("is_weekend"),
+            F.coalesce(F.trim(F.col("use_chip")), F.lit("")).alias("use_chip"),
+            F.coalesce(F.trim(F.col("merchant_state")), F.lit("")).alias("merchant_state"),
+            F.coalesce(F.trim(F.col("mcc")), F.lit("")).alias("mcc"),
+            errors_clean.alias("errors"),
+            has_error.alias("has_error"),
+            is_fraud_clean.alias("is_fraud"),
+        )
+        .select(*ANALYTICS_COLUMNS)
+    )
+
+
+def _write_csv_append(df: DataFrame, hdfs_path: str) -> None:
+    (
+        df.coalesce(1)
+        .write.mode("append")
+        .option("header", "true")
+        .option("emptyValue", "")
+        .option("nullValue", "")
+        .csv(hdfs_path)
+    )
+
+
+def _emit_realtime_alerts(
+    analytics_df: DataFrame,
+    batch_id: int,
+    fx: dict,
+    burst_tracker: BurstTransactionTracker,
+) -> None:
+    """In log tóm tắt micro-batch và cảnh báo tức thời cho Fraud / giao dịch liên tiếp."""
+    rows = analytics_df.select(
+        "credit_card",
+        "transaction_date",
+        "transaction_time",
+        "merchant_name",
+        "merchant_city",
+        "amount_usd",
+        "amount_vnd",
+        "errors",
+        "has_error",
+        "is_fraud",
+    ).collect()
+
+    total = len(rows)
+    fraud_rows = [r for r in rows if r["is_fraud"] == FRAUD_YES_VALUE]
+    error_count = sum(1 for r in rows if r["has_error"] == 1)
+    valid_count = total - len(fraud_rows)
+
+    print(
+        f"[BATCH #{batch_id}] total={total} | valid={valid_count} | "
+        f"fraud={len(fraud_rows)} | errors={error_count} | "
+        f"fx={fx['rate']} ({fx['source']})",
+        flush=True,
+    )
+
+    for r in fraud_rows:
+        print(
+            f"  [FRAUD ALERT] card={r['credit_card']} | {r['transaction_date']} {r['transaction_time']} | "
+            f"merchant={r['merchant_name']} ({r['merchant_city']}) | "
+            f"USD={r['amount_usd']:.2f} | VND={r['amount_vnd']:,.2f} | errors='{r['errors']}'",
+            flush=True,
+        )
+
+    for r in rows:
+        try:
+            tx_dt = datetime.strptime(
+                f"{r['transaction_date']} {r['transaction_time']}",
+                "%d/%m/%Y %H:%M:%S",
+            )
+        except ValueError:
+            continue
+        is_burst, burst_count = burst_tracker.record_and_check(r["credit_card"], tx_dt)
+        if is_burst:
+            print(
+                f"  [BURST ALERT] card={r['credit_card']} có {burst_count} giao dịch liên tiếp "
+                f"trong vòng {int(burst_tracker.window.total_seconds() // 60)} phút "
+                f"(mới nhất: {r['transaction_date']} {r['transaction_time']}, "
+                f"merchant={r['merchant_name']}, USD={r['amount_usd']:.2f})",
+                flush=True,
+            )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ODAP N11 TV2 — PySpark Structured Streaming (Kafka -> HDFS)")
+    parser.add_argument(
+        "--starting-offsets",
+        default="earliest",
+        choices=["earliest", "latest"],
+        help="Kafka startingOffsets khi chạy lần đầu chưa có checkpoint (mặc định: earliest)",
+    )
+    parser.add_argument(
+        "--trigger-seconds",
+        type=int,
+        default=2,
+        help="Chu kỳ xử lý micro-batch tính bằng giây (mặc định: 2)",
+    )
+    parser.add_argument(
+        "--burst-threshold",
+        type=int,
+        default=3,
+        help="Ngưỡng số giao dịch liên tiếp để bật cảnh báo BURST (mặc định: 3)",
+    )
+    parser.add_argument(
+        "--burst-window-minutes",
+        type=int,
+        default=15,
+        help="Cửa sổ thời gian (phút) để phát hiện giao dịch liên tiếp (mặc định: 15)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    valid_output_uri = f"{HDFS_DEFAULT_FS}{HDFS_VALID_STREAM_DIR}"
+    analytics_output_uri = f"{HDFS_DEFAULT_FS}{HDFS_ANALYTICS_STREAM_DIR}"
+    valid_checkpoint_uri = f"{HDFS_DEFAULT_FS}{HDFS_CHECKPOINT_VALID_DIR}"
+    analytics_checkpoint_uri = f"{HDFS_DEFAULT_FS}{HDFS_CHECKPOINT_ANALYTICS_DIR}"
+
+    fx_cache = DailyFXCache()
+    burst_tracker = BurstTransactionTracker(
+        threshold=args.burst_threshold,
+        window_minutes=args.burst_window_minutes,
+    )
+
+    # Khởi động trước tỷ giá để log rõ trạng thái ngay khi bật job
+    initial_fx = fx_cache.get()
+    print(
+        "=== ODAP N11 TV2 — PySpark Structured Streaming ===\n"
+        f"  Kafka broker:          {KAFKA_BOOTSTRAP_INTERNAL}\n"
+        f"  Kafka topic:           {KAFKA_TOPIC} (startingOffsets={args.starting_offsets})\n"
+        f"  HDFS valid sink:       {valid_output_uri} ({len(VALID_COLUMNS)} cols)\n"
+        f"  HDFS analytics sink:   {analytics_output_uri} ({len(ANALYTICS_COLUMNS)} cols)\n"
+        f"  Checkpoints:           {valid_checkpoint_uri} | {analytics_checkpoint_uri}\n"
+        f"  Initial FX (USD->VND): {initial_fx['rate']} (source={initial_fx['source']})",
+        flush=True,
+    )
+
+    spark = build_spark_session()
+    payload_schema = build_kafka_payload_schema()
+
+    raw_kafka_df = (
+        spark.readStream.format("kafka")
+        .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_INTERNAL)
+        .option("subscribe", KAFKA_TOPIC)
+        .option("startingOffsets", args.starting_offsets)
+        .option("failOnDataLoss", "false")
+        .load()
+    )
+
+    parsed_df = (
+        raw_kafka_df.select(F.from_json(F.col("value").cast("string"), payload_schema).alias("data"))
+        .filter(F.col("data").isNotNull())
+        .select("data.*")
+    )
+
+    def write_valid_batch(batch_df: DataFrame, batch_id: int) -> None:
+        if batch_df.isEmpty():
+            return
+        fx = fx_cache.get()
+        transformed = transform_transactions(batch_df, fx["rate"])
+        valid_df = transformed.filter(F.col("is_fraud") != F.lit(FRAUD_YES_VALUE)).select(*VALID_COLUMNS)
+        if not valid_df.isEmpty():
+            _write_csv_append(valid_df, valid_output_uri)
+
+    def write_analytics_batch(batch_df: DataFrame, batch_id: int) -> None:
+        if batch_df.isEmpty():
+            return
+        fx = fx_cache.get()
+        analytics_df = transform_transactions(batch_df, fx["rate"]).cache()
+        try:
+            if analytics_df.isEmpty():
+                return
+            _write_csv_append(analytics_df, analytics_output_uri)
+            _emit_realtime_alerts(analytics_df, batch_id, fx, burst_tracker)
+        finally:
+            analytics_df.unpersist()
+
+    trigger_interval = f"{args.trigger_seconds} seconds"
+
+    valid_query = (
+        parsed_df.writeStream.queryName("odap_valid_transactions_to_hdfs")
+        .foreachBatch(write_valid_batch)
+        .option("checkpointLocation", valid_checkpoint_uri)
+        .trigger(processingTime=trigger_interval)
+        .start()
+    )
+
+    analytics_query = (
+        parsed_df.writeStream.queryName("odap_analytics_transactions_to_hdfs")
+        .foreachBatch(write_analytics_batch)
+        .option("checkpointLocation", analytics_checkpoint_uri)
+        .trigger(processingTime=trigger_interval)
+        .start()
+    )
+
+    print("[READY] Streaming queries started. Waiting for Kafka messages...", flush=True)
+    try:
+        spark.streams.awaitAnyTermination()
+    except KeyboardInterrupt:
+        print("\n[STOP] Received interrupt signal. Stopping streaming queries...", flush=True)
+    finally:
+        for q in (valid_query, analytics_query):
+            if q.isActive:
+                q.stop()
+        spark.stop()
 
 
 if __name__ == "__main__":
