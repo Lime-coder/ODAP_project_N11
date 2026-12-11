@@ -39,11 +39,11 @@ services:
       - "9870:9870"
       - "9000:9000"
     environment:
-      ENSURE_NAMENODE_DIR: "/tmp/hadoop-root/dfs/name"
+      ENSURE_NAMENODE_DIR: "/data/dfs/name"
     volumes:
       - ./infra/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./infra/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-      - namenode-data:/tmp/hadoop-root/dfs/name
+      - namenode-data:/data
     networks:
       - odap-net
     healthcheck:
@@ -65,7 +65,7 @@ services:
     volumes:
       - ./infra/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./infra/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-      - datanode1-data:/tmp/hadoop-root/dfs/data
+      - datanode1-data:/data
     networks:
       - odap-net
 

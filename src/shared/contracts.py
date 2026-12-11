@@ -28,6 +28,10 @@ VCB_SCRAPE_URL = os.getenv(
     "VCB_SCRAPE_URL",
     "https://www.vietcombank.com.vn/vi-VN/KHCN/Cong-cu-tien-ich/Ty-gia",
 )
+VCB_SCRAPE_FALLBACK_URL = os.getenv(
+    "VCB_SCRAPE_FALLBACK_URL",
+    "https://webgia.com/ty-gia/vietcombank/",
+)
 DEFAULT_FALLBACK_USD_VND_RATE = 25450.0
 
 # 2. KAFKA MESSAGE CONTRACT (TV1 Producer -> TV2 Spark Streaming)
