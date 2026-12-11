@@ -188,7 +188,14 @@ let
     AddedDateTime = Table.AddColumn(
         TypedNumbers,
         "transaction_datetime",
-        each DateTime.From([transaction_date]) + Duration.From([transaction_time]),
+        each #datetime(
+            Date.Year([transaction_date]),
+            Date.Month([transaction_date]),
+            Date.Day([transaction_date]),
+            Time.Hour([transaction_time]),
+            Time.Minute([transaction_time]),
+            Time.Second([transaction_time])
+        ),
         type datetime
     ),
     AddedDayType = Table.AddColumn(
@@ -221,7 +228,8 @@ let
                 "RowsWithGap",
                 (tbl as table) as table =>
                     let
-                        Indexed = Table.AddIndexColumn(tbl, "_idx", 0, 1, Int64.Type),
+                        SortedGroup = Table.Sort(tbl, {{"transaction_datetime", Order.Ascending}}),
+                        Indexed = Table.AddIndexColumn(SortedGroup, "_idx", 0, 1, Int64.Type),
                         ShiftedDT = {null} & List.RemoveLastN(Indexed[transaction_datetime], 1),
                         ShiftedCity = {null} & List.RemoveLastN(Indexed[merchant_city], 1),
                         ColumnsList = Table.ToColumns(Indexed) & {ShiftedDT, ShiftedCity},
