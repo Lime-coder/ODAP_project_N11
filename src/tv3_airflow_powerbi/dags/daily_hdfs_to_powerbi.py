@@ -51,6 +51,7 @@ from shared.contracts import (
     HDFS_GOLD_DIR,
     HDFS_GOLD_VALID_FILE,
     HDFS_VALID_STREAM_DIR,
+    TIME_FORMAT,
     TIME_REGEX,
     VALID_COLUMNS,
     WEBHDFS_HOST_URL,
@@ -166,6 +167,11 @@ def _parse_and_validate_row(
     if not TIME_REGEX.match(tx_time):
         logger.warning("[SKIP] %s: invalid transaction_time '%s'", source_label, tx_time)
         return None
+    try:
+        datetime.strptime(tx_time, TIME_FORMAT)
+    except ValueError:
+        logger.warning("[SKIP] %s: unparseable transaction_time '%s'", source_label, tx_time)
+        return None
 
     try:
         usd = float(row["amount_usd"])
@@ -238,8 +244,19 @@ def _compact_stream_directory(
     deduped: dict[tuple[str, ...], dict[str, str]] = {}
 
     if not part_paths:
+        if local_export_file.exists():
+            with local_export_file.open("r", encoding="utf-8", newline="") as f:
+                existing_rows = list(csv.DictReader(f))
+            if existing_rows:
+                logger.warning(
+                    "[COMPACT] No CSV part files found in HDFS '%s'. Preserving existing %d row(s) in %s.",
+                    hdfs_stream_dir,
+                    len(existing_rows),
+                    local_export_file,
+                )
+                return existing_rows
         logger.warning(
-            "[COMPACT] No CSV part files found in HDFS '%s'. Writing header-only CSV.",
+            "[COMPACT] No CSV part files found in HDFS '%s' and no prior export exists. Writing header-only CSV.",
             hdfs_stream_dir,
         )
     else:
@@ -315,10 +332,11 @@ def _load_compacted_valid_rows(
     local_valid_file: Path,
 ) -> list[dict[str, str]]:
     """Read compacted valid rows from HDFS Gold (primary source of truth), falling back to local export if needed."""
-    gold_entries = client.list_status(HDFS_GOLD_VALID_FILE)
-    if gold_entries:
+    try:
         text = client.read_text(HDFS_GOLD_VALID_FILE)
         return list(csv.DictReader(io.StringIO(text)))
+    except requests.HTTPError as exc:
+        logger.warning("[SUMMARY] Could not read %s directly (%s); falling back to local export.", HDFS_GOLD_VALID_FILE, exc)
     if local_valid_file.exists():
         with local_valid_file.open("r", encoding="utf-8", newline="") as f:
             return list(csv.DictReader(f))

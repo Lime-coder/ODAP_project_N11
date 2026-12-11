@@ -16,9 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import sys
-import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,14 +33,15 @@ if SRC_DIR not in sys.path:
 from shared.contracts import (  # noqa: E402
     DEFAULT_FALLBACK_USD_VND_RATE,
     VCB_API_URL,
+    VCB_SCRAPE_FALLBACK_URL,
     VCB_SCRAPE_URL,
 )
 
 logger = logging.getLogger(__name__)
 
 VN_TZ = timezone(timedelta(hours=7))
-CACHE_FILE = Path(tempfile.gettempdir()) / "odap_n11_vcb_rate_cache.json"
-DEFAULT_SCRAPE_FALLBACK_URL = "https://webgia.com/ty-gia/vietcombank/"
+CACHE_DIR = Path.home() / ".cache" / "odap_n11"
+CACHE_FILE = CACHE_DIR / "vcb_rate_cache.json"
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -154,7 +155,7 @@ def _extract_usd_rate_from_html(html: str) -> float:
 
 
 def _fetch_from_web_scraping(scrape_url: str | None = None, timeout: int = 10) -> dict:
-    candidates = [scrape_url] if scrape_url else [VCB_SCRAPE_URL, DEFAULT_SCRAPE_FALLBACK_URL]
+    candidates = [scrape_url] if scrape_url else [VCB_SCRAPE_URL, VCB_SCRAPE_FALLBACK_URL]
     errors: list[str] = []
 
     for url in candidates:
@@ -192,10 +193,13 @@ def _load_disk_cache(date_key: str) -> dict | None:
 
 def _save_disk_cache(date_key: str, data: dict) -> None:
     try:
-        CACHE_FILE.write_text(
+        CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp_file = CACHE_DIR / f".vcb_rate_cache.{os.getpid()}.tmp"
+        tmp_file.write_text(
             json.dumps({date_key: data}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(tmp_file, CACHE_FILE)
     except Exception as exc:
         logger.debug("Could not write FX cache file %s: %s", CACHE_FILE, exc)
 

@@ -56,7 +56,12 @@ Active Merchants (Valid) =
 DISTINCTCOUNT ( valid_transactions[merchant_name] )
 
 Latest VCB Exchange Rate =
-MAX ( valid_transactions[exchange_rate] )
+VAR _LatestDate = MAX ( valid_transactions[transaction_date] )
+RETURN
+CALCULATE (
+    AVERAGE ( valid_transactions[exchange_rate] ),
+    valid_transactions[transaction_date] = _LatestDate
+)
 
 // Optional summary-table equivalents when binding visuals directly to daily_merchant_summary
 Summary Tx Count =

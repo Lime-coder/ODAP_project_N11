@@ -43,7 +43,6 @@ services:
     volumes:
       - ./infra/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./infra/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-      - namenode-data:/tmp/hadoop-root/dfs/name
     networks:
       - odap-net
     healthcheck:
@@ -65,7 +64,6 @@ services:
     volumes:
       - ./infra/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./infra/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-      - datanode1-data:/tmp/hadoop-root/dfs/data
     networks:
       - odap-net
 
@@ -150,7 +148,5 @@ networks:
 
 volumes:
   kafka-data:
-  namenode-data:
-  datanode1-data:
   spark-ivy:
   airflow-logs:

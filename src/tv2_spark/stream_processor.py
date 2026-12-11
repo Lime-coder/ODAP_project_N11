@@ -36,6 +36,7 @@ from pyspark.sql.types import StringType, StructField, StructType
 
 from shared.contracts import (
     ANALYTICS_COLUMNS,
+    DATE_FORMAT,
     FRAUD_NO_VALUE,
     FRAUD_YES_VALUE,
     HDFS_ANALYTICS_STREAM_DIR,
@@ -46,6 +47,7 @@ from shared.contracts import (
     KAFKA_BOOTSTRAP_INTERNAL,
     KAFKA_MESSAGE_FIELDS,
     KAFKA_TOPIC,
+    TIME_FORMAT,
     VALID_COLUMNS,
 )
 from tv1_ingestion.vcb_rate import get_usd_to_vnd_rate
@@ -97,7 +99,8 @@ class BurstTransactionTracker:
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
 
-        count = len(bucket)
+        # Chỉ đếm các giao dịch nằm trong cửa sổ [tx_dt - window, tx_dt] (loại sự kiện tương lai nếu out-of-order)
+        count = sum(1 for ts in bucket if cutoff <= ts <= tx_dt)
         return count >= self.threshold, count
 
 
@@ -146,16 +149,19 @@ def transform_transactions(parsed_df: DataFrame, exchange_rate: float) -> DataFr
     )
     is_weekend = F.when(dow_num.isin(1, 7), F.lit(1)).otherwise(F.lit(0))
 
-    # Chuẩn hóa thời gian `HH:MM` hoặc `H:MM` hoặc `HH:MM:SS` -> `hh:mm:ss`
+    # Chuẩn hóa & kiểm tra tính hợp lệ của thời gian `HH:MM` / `HH:MM:SS` -> `hh:mm:ss`
     time_parts = F.split(F.trim(F.col("time")), ":")
     hour_int = F.element_at(time_parts, 1).cast("int")
-    minute_str = F.lpad(F.coalesce(F.element_at(time_parts, 2), F.lit("00")), 2, "0")
-    second_str = F.lpad(F.coalesce(F.element_at(time_parts, 3), F.lit("00")), 2, "0")
+    minute_int = F.coalesce(F.element_at(time_parts, 2).cast("int"), F.lit(0))
+    second_int = F.coalesce(F.element_at(time_parts, 3).cast("int"), F.lit(0))
+    valid_time_cond = (
+        hour_int.between(0, 23) & minute_int.between(0, 59) & second_int.between(0, 59)
+    )
     transaction_time = F.concat_ws(
         ":",
         F.lpad(hour_int.cast("string"), 2, "0"),
-        minute_str,
-        second_str,
+        F.lpad(minute_int.cast("string"), 2, "0"),
+        F.lpad(second_int.cast("string"), 2, "0"),
     )
 
     # Làm sạch số tiền USD (hỗ trợ cả giao dịch hoàn tiền âm như "$-77.00")
@@ -170,11 +176,13 @@ def transform_transactions(parsed_df: DataFrame, exchange_rate: float) -> DataFr
         F.trim(F.col("is_fraud")),
     ).otherwise(F.lit(FRAUD_NO_VALUE))
 
+    spark_date_pattern = DATE_FORMAT.replace("%d", "dd").replace("%m", "MM").replace("%Y", "yyyy")
+
     return (
-        parsed_df.filter(tx_date.isNotNull() & amount_usd.isNotNull() & hour_int.isNotNull())
+        parsed_df.filter(tx_date.isNotNull() & amount_usd.isNotNull() & valid_time_cond)
         .select(
             F.concat(F.lit("User"), user_str, F.lit("_Card"), card_str).alias("credit_card"),
-            F.date_format(tx_date, "dd/MM/yyyy").alias("transaction_date"),
+            F.date_format(tx_date, spark_date_pattern).alias("transaction_date"),
             transaction_time.alias("transaction_time"),
             F.coalesce(F.trim(F.col("merchant_name")), F.lit("")).alias("merchant_name"),
             F.coalesce(F.trim(F.col("merchant_city")), F.lit("")).alias("merchant_city"),
@@ -216,46 +224,62 @@ def _emit_realtime_alerts(
     batch_id: int,
     fx: dict,
     burst_tracker: BurstTransactionTracker,
+    max_alert_rows: int = 500,
 ) -> None:
-    """In log tóm tắt micro-batch và cảnh báo tức thời cho Fraud / giao dịch liên tiếp."""
-    rows = analytics_df.select(
-        "credit_card",
-        "transaction_date",
-        "transaction_time",
-        "merchant_name",
-        "merchant_city",
-        "amount_usd",
-        "amount_vnd",
-        "errors",
-        "has_error",
-        "is_fraud",
-    ).collect()
+    """In log tóm tắt micro-batch và cảnh báo tức thời (giới hạn số dòng kéo về driver khi chạy bulk)."""
+    stats = analytics_df.agg(
+        F.count(F.lit(1)).alias("total"),
+        F.sum(F.when(F.col("is_fraud") == F.lit(FRAUD_YES_VALUE), F.lit(1)).otherwise(F.lit(0))).alias("fraud_cnt"),
+        F.sum(F.col("has_error")).alias("error_cnt"),
+    ).first()
 
-    total = len(rows)
-    fraud_rows = [r for r in rows if r["is_fraud"] == FRAUD_YES_VALUE]
-    error_count = sum(1 for r in rows if r["has_error"] == 1)
-    valid_count = total - len(fraud_rows)
+    total = int(stats["total"] or 0)
+    fraud_cnt = int(stats["fraud_cnt"] or 0)
+    error_count = int(stats["error_cnt"] or 0)
+    valid_count = total - fraud_cnt
 
     print(
         f"[BATCH #{batch_id}] total={total} | valid={valid_count} | "
-        f"fraud={len(fraud_rows)} | errors={error_count} | "
+        f"fraud={fraud_cnt} | errors={error_count} | "
         f"fx={fx['rate']} ({fx['source']})",
         flush=True,
     )
 
-    for r in fraud_rows:
-        print(
-            f"  [FRAUD ALERT] card={r['credit_card']} | {r['transaction_date']} {r['transaction_time']} | "
-            f"merchant={r['merchant_name']} ({r['merchant_city']}) | "
-            f"USD={r['amount_usd']:.2f} | VND={r['amount_vnd']:,.2f} | errors='{r['errors']}'",
-            flush=True,
+    if fraud_cnt > 0:
+        fraud_rows = (
+            analytics_df.filter(F.col("is_fraud") == F.lit(FRAUD_YES_VALUE))
+            .select(
+                "credit_card",
+                "transaction_date",
+                "transaction_time",
+                "merchant_name",
+                "merchant_city",
+                "amount_usd",
+                "amount_vnd",
+                "errors",
+            )
+            .limit(50)
+            .collect()
         )
+        for r in fraud_rows:
+            print(
+                f"  [FRAUD ALERT] card={r['credit_card']} | {r['transaction_date']} {r['transaction_time']} | "
+                f"merchant={r['merchant_name']} ({r['merchant_city']}) | "
+                f"USD={r['amount_usd']:.2f} | VND={r['amount_vnd']:,.2f} | errors='{r['errors']}'",
+                flush=True,
+            )
 
-    for r in rows:
+    dt_fmt = f"{DATE_FORMAT} {TIME_FORMAT}"
+    sample_rows = (
+        analytics_df.select("credit_card", "transaction_date", "transaction_time", "merchant_name", "amount_usd")
+        .limit(max_alert_rows)
+        .collect()
+    )
+    for r in sample_rows:
         try:
             tx_dt = datetime.strptime(
                 f"{r['transaction_date']} {r['transaction_time']}",
-                "%d/%m/%Y %H:%M:%S",
+                dt_fmt,
             )
         except ValueError:
             continue

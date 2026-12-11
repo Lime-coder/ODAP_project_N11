@@ -50,22 +50,28 @@ let
     RawContent = try File.Contents(LivePath) otherwise File.Contents(SamplePath),
     Source = Csv.Document(RawContent, [Delimiter=",", Columns=8, Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
     PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
-    TypedLocale = Table.TransformColumnTypes(
+    TypedDates = Table.TransformColumnTypes(
         PromotedHeaders,
         {
-            {"credit_card", type text},
             {"transaction_date", type date},
-            {"transaction_time", type time},
+            {"transaction_time", type time}
+        },
+        "vi-VN"
+    ),
+    TypedNumbers = Table.TransformColumnTypes(
+        TypedDates,
+        {
+            {"credit_card", type text},
             {"merchant_name", type text},
             {"merchant_city", type text},
             {"amount_usd", type number},
             {"exchange_rate", type number},
             {"amount_vnd", type number}
         },
-        "vi-VN"
+        "en-US"
     ),
     AddedMerchantShort = Table.AddColumn(
-        TypedLocale,
+        TypedNumbers,
         "merchant_short_id",
         each "M#" & Text.End([merchant_name], 6),
         type text
@@ -81,25 +87,50 @@ in
 /*
 let
     LivePath = ProjectRoot & "\data\exports\daily_merchant_summary.csv",
-    Source = Csv.Document(File.Contents(LivePath), [Delimiter=",", Columns=9, Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
-    PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
-    TypedLocale = Table.TransformColumnTypes(
-        PromotedHeaders,
-        {
-            {"transaction_date", type date},
-            {"year", Int64.Type},
-            {"month", Int64.Type},
-            {"day", Int64.Type},
-            {"merchant_name", type text},
-            {"merchant_city", type text},
-            {"transaction_count", Int64.Type},
-            {"total_amount_usd", type number},
-            {"total_amount_vnd", type number}
-        },
-        "vi-VN"
-    ),
+    SummaryFromLive =
+        let
+            Source = Csv.Document(File.Contents(LivePath), [Delimiter=",", Columns=9, Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
+            PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
+            TypedDates = Table.TransformColumnTypes(PromotedHeaders, {{"transaction_date", type date}}, "vi-VN"),
+            TypedNumbers = Table.TransformColumnTypes(
+                TypedDates,
+                {
+                    {"year", Int64.Type},
+                    {"month", Int64.Type},
+                    {"day", Int64.Type},
+                    {"merchant_name", type text},
+                    {"merchant_city", type text},
+                    {"transaction_count", Int64.Type},
+                    {"total_amount_usd", type number},
+                    {"total_amount_vnd", type number}
+                },
+                "en-US"
+            )
+        in
+            TypedNumbers,
+    SummaryFallback =
+        let
+            Grouped = Table.Group(
+                valid_transactions,
+                {"transaction_date", "merchant_name", "merchant_city"},
+                {
+                    {"transaction_count", each Table.RowCount(_), Int64.Type},
+                    {"total_amount_usd", each Number.Round(List.Sum([amount_usd]), 2), type number},
+                    {"total_amount_vnd", each Number.Round(List.Sum([amount_vnd]), 2), type number}
+                }
+            ),
+            WithYear = Table.AddColumn(Grouped, "year", each Date.Year([transaction_date]), Int64.Type),
+            WithMonth = Table.AddColumn(WithYear, "month", each Date.Month([transaction_date]), Int64.Type),
+            WithDay = Table.AddColumn(WithMonth, "day", each Date.Day([transaction_date]), Int64.Type),
+            Reordered = Table.SelectColumns(
+                WithDay,
+                {"transaction_date", "year", "month", "day", "merchant_name", "merchant_city", "transaction_count", "total_amount_usd", "total_amount_vnd"}
+            )
+        in
+            Reordered,
+    BaseTable = try SummaryFromLive otherwise SummaryFallback,
     AddedMerchantShort = Table.AddColumn(
-        TypedLocale,
+        BaseTable,
         "merchant_short_id",
         each "M#" & Text.End([merchant_name], 6),
         type text
@@ -120,12 +151,18 @@ let
     RawContent = try File.Contents(LivePath) otherwise File.Contents(SamplePath),
     Source = Csv.Document(RawContent, [Delimiter=",", Columns=22, Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
     PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
-    TypedLocale = Table.TransformColumnTypes(
+    TypedDates = Table.TransformColumnTypes(
         PromotedHeaders,
         {
-            {"credit_card", type text},
             {"transaction_date", type date},
-            {"transaction_time", type time},
+            {"transaction_time", type time}
+        },
+        "vi-VN"
+    ),
+    TypedNumbers = Table.TransformColumnTypes(
+        TypedDates,
+        {
+            {"credit_card", type text},
             {"merchant_name", type text},
             {"merchant_city", type text},
             {"amount_usd", type number},
@@ -146,12 +183,12 @@ let
             {"has_error", Int64.Type},
             {"is_fraud", type text}
         },
-        "vi-VN"
+        "en-US"
     ),
     AddedDateTime = Table.AddColumn(
-        TypedLocale,
+        TypedNumbers,
         "transaction_datetime",
-        each [transaction_date] & [transaction_time],
+        each DateTime.From([transaction_date]) + Duration.From([transaction_time]),
         type datetime
     ),
     AddedDayType = Table.AddColumn(
@@ -171,14 +208,14 @@ let
             else "Giá trị lớn (>= $500)",
         type text
     ),
-    // Sort by card_id + transaction_datetime to compute consecutive time gap (Question #5)
+    // Sort by (user_id, card_id, transaction_datetime) to compute consecutive time gap (Question #5)
     Sorted = Table.Sort(
         AddedValueBand,
-        {{"card_id", Order.Ascending}, {"transaction_datetime", Order.Ascending}}
+        {{"user_id", Order.Ascending}, {"card_id", Order.Ascending}, {"transaction_datetime", Order.Ascending}}
     ),
     GroupedByCard = Table.Group(
         Sorted,
-        {"card_id"},
+        {"user_id", "card_id"},
         {
             {
                 "RowsWithGap",
@@ -206,7 +243,7 @@ let
     Expanded = Table.ExpandTableColumn(
         GroupedByCard,
         "RowsWithGap",
-        List.RemoveItems(Table.ColumnNames(Sorted), {"card_id"}) & {"prev_city", "minutes_since_prev_tx"}
+        List.RemoveItems(Table.ColumnNames(Sorted), {"user_id", "card_id"}) & {"prev_city", "minutes_since_prev_tx"}
     ),
     AddedMerchantShort = Table.AddColumn(
         Expanded,
