@@ -55,12 +55,16 @@ ODAP_project_N11/
 ├── infra/                          # [Lead] Cấu hình Hadoop (hadoop/*.xml) & spark.Dockerfile
 ├── src/                            # Toàn bộ mã nguồn (chia rõ 1 người = 1 thư mục)
 │   ├── shared/                     #   [Lead] Hợp đồng chung (contracts.py) & client WebHDFS (webhdfs.py)
-│   ├── tv1_ingestion/              #   [TV1]  producer.py (Kafka POS) + vcb_rate.py (Tỷ giá API/Scraping)
+│   ├── tv1_ingestion/              #   [TV1]  producer.py (Kafka POS), vcb_rate.py (Tỷ giá VCB), test_tv1.py
 │   ├── tv2_spark/                  #   [TV2]  stream_processor.py (PySpark Streaming -> HDFS)
-│   └── tv3_airflow_powerbi/        #   [TV3]  dags/daily_hdfs_to_powerbi.py + powerbi/*.pbix
-├── data/                           # Input CSV gốc + exports/ (CSV sạch cho Power BI, chỉ track samples/)
+│   └── tv3_airflow_powerbi/        #   [TV3]  dags/daily_hdfs_to_powerbi.py + powerbi/ (.pbix, M, DAX, MCC)
+├── data/                           # Input CSV gốc + exports/ (CSV runtime cho Power BI, chỉ track samples/)
 ├── scripts/                        # Script test độc lập (mock_kafka, seed_hdfs, verify_contract, check_ownership)
-├── docs/                           # system_config.md, analysis/, tasks/ (TV1..TV3.md)
+├── docs/                           # Tài liệu thiết kế & hướng dẫn
+│   ├── system_config.md            #   Kiến trúc chi tiết, Data Contract & 9 quyết định cấu hình
+│   ├── huong_dan_chay_va_kiem_thu.md # Hướng dẫn chạy trọn luồng từ đầu đến cuối & checklist nghiệm thu
+│   ├── analysis/insights.md        #   Trả lời chi tiết 10 câu hỏi phân tích (*) kèm số liệu 19,963 dòng
+│   └── tasks/                      #   Đề bài từng thành viên (TV1..TV3.md)
 ├── AGENTS.md                       # Bộ luật chi tiết cho thành viên & AI Agent
 ├── docker-compose.yml              # Khởi chạy Kafka + Hadoop + Spark + Airflow bằng 1 lệnh
 ├── .env.example                    # Mẫu biến môi trường (copy thành .env trên máy cá nhân)
@@ -69,27 +73,33 @@ ODAP_project_N11/
 
 ---
 
-## 5. Hướng dẫn Bắt đầu trong 5 Phút (Windows PowerShell)
+## 5. Thiết lập Môi trường & Lưu ý Khi Chạy (Windows PowerShell)
 
 ```powershell
 # Bước 1: Clone repo & vào thư mục dự án
 git clone https://github.com/Lime-coder/ODAP_project_N11.git
 cd ODAP_project_N11
 
-# Bước 2: Chuyển sang nhánh riêng của bạn (VD: TV2 dùng feat/tv2-spark, TV3 dùng feat/tv3-airflow-pbi)
-git checkout -b feat/tv2-spark
-
-# Bước 3: Tạo file .env cá nhân (tự động bị .gitignore, không lên Git)
+# Bước 2: Tạo file .env cá nhân (tự động bị .gitignore, không lên Git)
 Copy-Item .env.example .env
 
-# Bước 4: Khởi động toàn bộ hạ tầng Docker (mở sẵn Docker Desktop trước)
+# Bước 3: Mở sẵn Docker Desktop rồi khởi động toàn bộ 5 container
 docker compose up -d --build
 
-# Bước 5: Tạo môi trường ảo Python & cài thư viện trên Windows
+# Bước 4: Tạo môi trường ảo Python & cài thư viện trên Windows
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
+
+**Lưu ý quan trọng khi thiết lập & chạy thử:**
+- **Chờ Airflow khởi động:** Sau `docker compose up -d`, chờ ~45 giây để `odap-airflow` chạy xong `db migrate` và mở cổng `http://localhost:8081` (`admin` / `admin`).
+- **Python 3.13+ trên Windows:** Nếu `pip install -r requirements.txt` báo lỗi build wheel `lxml`, chỉ cần cài 4 gói cần thiết cho host: `pip install kafka-python-ng==2.2.3 requests==2.32.3 beautifulsoup4==4.12.3 python-dotenv==1.0.1` *(Spark container đã cài sẵn `lxml`)*.
+- **Dữ liệu `data/exports/*.csv` là dữ liệu local:** Không commit lên Git — mỗi máy tự sinh lại bằng luồng Demo hoặc Bulk (19,963 dòng) trong ~20 giây.
+- **Xem file trên Hadoop UI (`:9870`):** Nút *"Head the file"* chuyển hướng sang `datanode1:9864`; xem nhanh bằng `docker exec odap-namenode hdfs dfs -cat ...` hoặc thêm `127.0.0.1 datanode1` vào file `hosts` Windows.
+
+> **👉 Hướng dẫn chạy trọn luồng từ đầu đến cuối (Demo 1–5s, Bulk 19,963 dòng, Power BI & Checklist Nghiệm thu):**  
+> Xem chi tiết tại **[docs/huong_dan_chay_va_kiem_thu.md](./docs/huong_dan_chay_va_kiem_thu.md)**.
 
 | Dịch vụ | Địa chỉ trên Windows | Tài khoản mặc định |
 | :--- | :--- | :--- |
