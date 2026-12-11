@@ -28,6 +28,7 @@ flowchart LR
 | **[README.md](./README.md)** *(file này)* | Tổng quan dự án, kiến trúc tóm tắt, 5 luật vàng, hướng dẫn setup Windows & chia việc. | **Cả 3 thành viên** (đọc đầu tiên) |
 | **[AGENTS.md](./AGENTS.md)** | Quy tắc nghiêm ngặt về quyền sở hữu thư mục, hợp đồng dữ liệu, bảo mật & tiêu chí PR cho **cả người và AI Agent**. | **Cả 3 thành viên + AI Agent** |
 | **[docs/system_config.md](./docs/system_config.md)** | Giải thích dễ hiểu từng công nghệ (`CSV Schema`, `HDFS Path`, `Data Contract`), bảng cột chi tiết và 9 quyết định cấu hình. | **Cả 3 thành viên** (đọc để hiểu sâu & chuẩn bị vấn đáp) |
+| **[docs/huong_dan_chay_va_kiem_thu.md](./docs/huong_dan_chay_va_kiem_thu.md)** | Hướng dẫn chạy trọn luồng từ đầu đến cuối (Demo 1–5s & Bulk 19,963 dòng), bộ lệnh tự test & checklist nghiệm thu đề bài. | **Cả 3 thành viên** (dùng để test, quay Video Demo & vấn đáp) |
 | **[docs/tasks/TV1_ingestion_fx.md](./docs/tasks/TV1_ingestion_fx.md)** | Đề bài chi tiết phần **Kafka Producer + Tỷ giá Vietcombank**. | **TV1** |
 | **[docs/tasks/TV2_spark_streaming.md](./docs/tasks/TV2_spark_streaming.md)** | Đề bài chi tiết phần **PySpark Streaming → HDFS** (+ cách tự test độc lập). | **TV2** |
 | **[docs/tasks/TV3_airflow_powerbi.md](./docs/tasks/TV3_airflow_powerbi.md)** | Đề bài chi tiết phần **Airflow DAG + Power BI + 10 phân tích** (+ cách tự test độc lập). | **TV3** |
