@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict, deque
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Deque
 
 from pyspark.sql import DataFrame, SparkSession
@@ -53,15 +53,18 @@ from shared.contracts import (
 from tv1_ingestion.vcb_rate import get_usd_to_vnd_rate
 
 
+VN_TZ = timezone(timedelta(hours=7))
+
+
 class DailyFXCache:
-    """Cache tỷ giá USD -> VND theo ngày trong driver để tránh gọi HTTP lặp lại."""
+    """Cache tỷ giá USD -> VND theo ngày (UTC+7) trong driver để khớp với `vcb_rate.py`."""
 
     def __init__(self) -> None:
         self._cached_day: date | None = None
         self._cached_fx: dict | None = None
 
     def get(self) -> dict:
-        today = date.today()
+        today = datetime.now(VN_TZ).date()
         if self._cached_fx is None or self._cached_day != today:
             self._cached_fx = get_usd_to_vnd_rate()
             self._cached_day = today

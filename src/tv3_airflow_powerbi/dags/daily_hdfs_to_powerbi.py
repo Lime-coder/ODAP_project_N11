@@ -244,21 +244,25 @@ def _compact_stream_directory(
     deduped: dict[tuple[str, ...], dict[str, str]] = {}
 
     if not part_paths:
+        preserved = 0
         if local_export_file.exists():
             with local_export_file.open("r", encoding="utf-8", newline="") as f:
-                existing_rows = list(csv.DictReader(f))
-            if existing_rows:
-                logger.warning(
-                    "[COMPACT] No CSV part files found in HDFS '%s'. Preserving existing %d row(s) in %s.",
-                    hdfs_stream_dir,
-                    len(existing_rows),
-                    local_export_file,
-                )
-                return existing_rows
-        logger.warning(
-            "[COMPACT] No CSV part files found in HDFS '%s' and no prior export exists. Writing header-only CSV.",
-            hdfs_stream_dir,
-        )
+                for row in csv.DictReader(f):
+                    if row:
+                        deduped[_dedup_key(row)] = row
+                        preserved += 1
+        if preserved > 0:
+            logger.warning(
+                "[COMPACT] No CSV part files found in HDFS '%s'. Republishing %d preserved row(s) from %s to HDFS Gold.",
+                hdfs_stream_dir,
+                preserved,
+                local_export_file,
+            )
+        else:
+            logger.warning(
+                "[COMPACT] No CSV part files found in HDFS '%s' and no prior export exists. Writing header-only CSV.",
+                hdfs_stream_dir,
+            )
     else:
         for part_path in part_paths:
             text = client.read_text(part_path)
