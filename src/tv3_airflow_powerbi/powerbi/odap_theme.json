@@ -1,44 +1,108 @@
 {
-  "name": "ODAP N11 Credit Card Analytics",
+  "name": "ODAP N11 — CVD-Safe Blue-Orange Theme",
   "dataColors": [
     "#1D4ED8",
-    "#0EA5E9",
-    "#10B981",
-    "#F59E0B",
-    "#EF4444",
-    "#8B5CF6",
-    "#14B8A6",
-    "#64748B"
+    "#EA580C",
+    "#64748B",
+    "#60A5FA",
+    "#FB923C",
+    "#94A3B8",
+    "#1E3A8A",
+    "#CBD5E1"
   ],
   "background": "#F8FAFC",
   "foreground": "#0F172A",
   "tableAccent": "#1D4ED8",
-  "good": "#10B981",
-  "neutral": "#F59E0B",
-  "bad": "#EF4444",
+  "good": "#1D4ED8",
+  "neutral": "#64748B",
+  "bad": "#EA580C",
   "maximum": "#1E3A8A",
-  "center": "#38BDF8",
+  "center": "#93C5FD",
   "minimum": "#DBEAFE",
   "textClasses": {
     "title": {
       "fontFace": "Segoe UI Semibold",
-      "fontSize": 13,
+      "fontSize": 12,
       "color": "#0F172A"
     },
     "header": {
       "fontFace": "Segoe UI Semibold",
-      "fontSize": 11,
+      "fontSize": 10.5,
       "color": "#1E293B"
     },
     "callout": {
       "fontFace": "Segoe UI Bold",
-      "fontSize": 22,
+      "fontSize": 24,
       "color": "#1D4ED8"
     },
     "label": {
       "fontFace": "Segoe UI",
-      "fontSize": 10,
-      "color": "#334155"
+      "fontSize": 9.5,
+      "color": "#475569"
+    }
+  },
+  "visualStyles": {
+    "*": {
+      "*": {
+        "background": [
+          {
+            "color": {
+              "solid": {
+                "color": "#FFFFFF"
+              }
+            },
+            "transparency": 0
+          }
+        ],
+        "border": [
+          {
+            "show": true,
+            "color": {
+              "solid": {
+                "color": "#E2E8F0"
+              }
+            },
+            "radius": 8
+          }
+        ],
+        "title": [
+          {
+            "show": true,
+            "fontFamily": "Segoe UI Semibold",
+            "fontSize": 12,
+            "fontColor": {
+              "solid": {
+                "color": "#0F172A"
+              }
+            }
+          }
+        ],
+        "subTitle": [
+          {
+            "fontFamily": "Segoe UI",
+            "fontSize": 9.5,
+            "fontColor": {
+              "solid": {
+                "color": "#64748B"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "page": {
+      "*": {
+        "background": [
+          {
+            "color": {
+              "solid": {
+                "color": "#F8FAFC"
+              }
+            },
+            "transparency": 0
+          }
+        ]
+      }
     }
   }
 }
