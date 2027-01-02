@@ -195,7 +195,8 @@ def _parse_and_validate_row(
 def _dedup_key(row: dict[str, str]) -> tuple[str, ...]:
     """
     Build deterministic natural business key for idempotent deduplication across repeated runs or replays.
-    Verified unique across all 19,963 rows in User0_credit_card_transactions.csv.
+    Includes `errors` and `is_fraud` when present (analytics stream) so a declined swipe and a
+    subsequent approved retry within the same minute do not overwrite each other.
     """
     return (
         row["credit_card"],
@@ -204,6 +205,8 @@ def _dedup_key(row: dict[str, str]) -> tuple[str, ...]:
         row["merchant_name"],
         row["merchant_city"],
         f"{float(row['amount_usd']):.2f}",
+        row.get("errors", "").strip(),
+        row.get("is_fraud", "").strip(),
     )
 
 
@@ -516,6 +519,72 @@ def run_notify_powerbi_refresh(exports_dir: Path | None = None) -> dict[str, int
     return row_counts
 
 
+def run_reconcile_gold_outputs(exports_dir: Path | None = None) -> dict[str, float | int]:
+    """
+    Automated cross-file reconciliation before Power BI refresh:
+      1. Assert `valid_count + fraud_count == analytics_count` (no silent drift between streams).
+      2. Assert `SUM(daily_merchant_summary.total_amount_vnd)` matches `SUM(valid_transactions.amount_vnd)`.
+      3. Assert `SUM(daily_merchant_summary.transaction_count) == valid_count`.
+    """
+    out_dir = resolve_exports_dir(exports_dir)
+    valid_path = out_dir / EXPORT_VALID_FILENAME
+    analytics_path = out_dir / EXPORT_ANALYTICS_FILENAME
+    summary_path = out_dir / EXPORT_DAILY_SUMMARY_FILENAME
+
+    with valid_path.open("r", encoding="utf-8", newline="") as f:
+        valid_rows = list(csv.DictReader(f))
+    with analytics_path.open("r", encoding="utf-8", newline="") as f:
+        analytics_rows = list(csv.DictReader(f))
+    with summary_path.open("r", encoding="utf-8", newline="") as f:
+        summary_rows = list(csv.DictReader(f))
+
+    valid_cnt = len(valid_rows)
+    analytics_cnt = len(analytics_rows)
+    fraud_cnt = sum(1 for r in analytics_rows if r.get("is_fraud") == FRAUD_YES_VALUE)
+    summary_tx_cnt = sum(int(r["transaction_count"]) for r in summary_rows)
+
+    valid_vnd = round(sum(float(r["amount_vnd"]) for r in valid_rows), 2)
+    summary_vnd = round(sum(float(r["total_amount_vnd"]) for r in summary_rows), 2)
+
+    if valid_cnt + fraud_cnt != analytics_cnt:
+        raise ValueError(
+            f"[RECONCILE FAIL] Row count mismatch: valid({valid_cnt}) + fraud({fraud_cnt}) "
+            f"!= analytics({analytics_cnt})"
+        )
+    if summary_tx_cnt != valid_cnt:
+        raise ValueError(
+            f"[RECONCILE FAIL] Summary tx count ({summary_tx_cnt}) != valid_transactions ({valid_cnt})"
+        )
+    if abs(valid_vnd - summary_vnd) > 5.0:
+        raise ValueError(
+            f"[RECONCILE FAIL] VND total mismatch: valid={valid_vnd:,.2f} vs summary={summary_vnd:,.2f}"
+        )
+
+    report = {
+        "valid_rows": valid_cnt,
+        "analytics_rows": analytics_cnt,
+        "fraud_rows": fraud_cnt,
+        "summary_groups": len(summary_rows),
+        "valid_total_vnd": valid_vnd,
+        "summary_total_vnd": summary_vnd,
+    }
+    logger.info("[RECONCILE PASS] Gold outputs reconciled cleanly: %s", report)
+    return report
+
+
+def _on_task_failure(context: dict) -> None:
+    ti = context.get("task_instance")
+    dag_id = getattr(ti, "dag_id", "daily_hdfs_to_powerbi")
+    task_id = getattr(ti, "task_id", "unknown")
+    exc = context.get("exception")
+    logger.error(
+        "[AIRFLOW ALERT] Task failed | dag=%s | task=%s | error=%s",
+        dag_id,
+        task_id,
+        exc,
+    )
+
+
 # Zero-arg callables wired into Airflow PythonOperator tasks
 def compact_valid_transactions_task() -> int:
     return run_compact_valid_transactions()
@@ -529,6 +598,10 @@ def build_daily_merchant_summary_task() -> int:
     return run_build_daily_merchant_summary()
 
 
+def reconcile_gold_outputs_task() -> dict[str, float | int]:
+    return run_reconcile_gold_outputs()
+
+
 def notify_powerbi_refresh_task() -> dict[str, int]:
     return run_notify_powerbi_refresh()
 
@@ -536,15 +609,18 @@ def notify_powerbi_refresh_task() -> dict[str, int]:
 if DAG is not None and PythonOperator is not None:
     with DAG(
         dag_id="daily_hdfs_to_powerbi",
-        description="Gộp file CSV streaming từ HDFS mỗi ngày và xuất bản sạch cho Power BI",
+        description="Gộp file CSV streaming từ HDFS mỗi ngày, đối soát chất lượng và xuất bản sạch cho Power BI",
         start_date=datetime(2026, 1, 1),
         schedule="@daily",
         catchup=False,
         max_active_runs=1,
         default_args={
             "owner": "tv3",
-            "retries": 1,
+            "retries": 3,
             "retry_delay": timedelta(minutes=2),
+            "retry_exponential_backoff": True,
+            "execution_timeout": timedelta(minutes=15),
+            "on_failure_callback": _on_task_failure,
         },
         tags=["odap", "n11", "hdfs", "powerbi"],
     ) as dag:
@@ -563,12 +639,22 @@ if DAG is not None and PythonOperator is not None:
             python_callable=build_daily_merchant_summary_task,
         )
 
+        reconcile_gold_outputs = PythonOperator(
+            task_id="reconcile_gold_outputs",
+            python_callable=reconcile_gold_outputs_task,
+        )
+
         notify_powerbi_refresh = PythonOperator(
             task_id="notify_powerbi_refresh",
             python_callable=notify_powerbi_refresh_task,
         )
 
-        [compact_valid_transactions, compact_analytics_transactions] >> build_daily_merchant_summary >> notify_powerbi_refresh
+        (
+            [compact_valid_transactions, compact_analytics_transactions]
+            >> build_daily_merchant_summary
+            >> reconcile_gold_outputs
+            >> notify_powerbi_refresh
+        )
 
 
 def _cli_main() -> int:
@@ -589,6 +675,7 @@ def _cli_main() -> int:
     run_compact_valid_transactions(client=client, exports_dir=exports_dir)
     run_compact_analytics_transactions(client=client, exports_dir=exports_dir)
     run_build_daily_merchant_summary(client=client, exports_dir=exports_dir)
+    run_reconcile_gold_outputs(exports_dir=exports_dir)
     run_notify_powerbi_refresh(exports_dir=exports_dir)
     return 0
 

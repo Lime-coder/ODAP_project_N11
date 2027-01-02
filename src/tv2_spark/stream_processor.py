@@ -54,6 +54,7 @@ from tv1_ingestion.vcb_rate import get_usd_to_vnd_rate
 
 
 VN_TZ = timezone(timedelta(hours=7))
+HDFS_QUARANTINE_DIR = "/data/quarantine/streaming"
 
 
 class DailyFXCache:
@@ -127,11 +128,128 @@ def build_spark_session(app_name: str = "ODAP-N11-CreditCard-Streaming") -> Spar
     return spark
 
 
+def transform_and_split_quarantine(
+    raw_batch_df: DataFrame,
+    payload_schema: StructType,
+    exchange_rate: float,
+) -> tuple[DataFrame, DataFrame]:
+    """
+    Parse JSON từ Kafka và tách 2 luồng (Data Firewall / Quarantine):
+      - `analytics_df`: toàn bộ bản ghi hợp lệ theo `ANALYTICS_COLUMNS`.
+      - `quarantine_df`: các bản ghi JSON hỏng hoặc sai ngày/giờ/số tiền kèm `reject_reason` & `raw_payload`,
+        tuyệt đối không loại âm thầm (no silent drops).
+    """
+    with_parsed = raw_batch_df.select(
+        F.col("value").cast("string").alias("raw_payload"),
+        F.from_json(F.col("value").cast("string"), payload_schema).alias("data"),
+    )
+
+    user_str = F.trim(F.col("data.user"))
+    card_str = F.trim(F.col("data.card"))
+    year_int = F.trim(F.col("data.year")).cast("int")
+    month_int = F.trim(F.col("data.month")).cast("int")
+    day_int = F.trim(F.col("data.day")).cast("int")
+
+    tx_date = F.make_date(year_int, month_int, day_int)
+    dow_num = F.dayofweek(tx_date)
+    day_of_week = (
+        F.when(dow_num == 1, F.lit("Sun"))
+        .when(dow_num == 2, F.lit("Mon"))
+        .when(dow_num == 3, F.lit("Tue"))
+        .when(dow_num == 4, F.lit("Wed"))
+        .when(dow_num == 5, F.lit("Thu"))
+        .when(dow_num == 6, F.lit("Fri"))
+        .when(dow_num == 7, F.lit("Sat"))
+        .otherwise(F.lit(""))
+    )
+    is_weekend = F.when(dow_num.isin(1, 7), F.lit(1)).otherwise(F.lit(0))
+
+    time_parts = F.split(F.trim(F.col("data.time")), ":")
+    hour_int = F.element_at(time_parts, 1).cast("int")
+    minute_int = F.coalesce(F.element_at(time_parts, 2).cast("int"), F.lit(0))
+    second_int = F.coalesce(F.element_at(time_parts, 3).cast("int"), F.lit(0))
+    valid_time_cond = (
+        hour_int.between(0, 23) & minute_int.between(0, 59) & second_int.between(0, 59)
+    )
+    transaction_time = F.concat_ws(
+        ":",
+        F.lpad(hour_int.cast("string"), 2, "0"),
+        F.lpad(minute_int.cast("string"), 2, "0"),
+        F.lpad(second_int.cast("string"), 2, "0"),
+    )
+
+    amount_usd = F.regexp_replace(F.trim(F.col("data.amount")), r"[\$,\s]", "").cast("double")
+    rate_col = F.lit(float(exchange_rate)).cast("double")
+    amount_vnd = F.round(amount_usd * rate_col, 2)
+
+    errors_clean = F.coalesce(F.trim(F.col("data.errors")), F.lit(""))
+    has_error = F.when(F.length(errors_clean) > 0, F.lit(1)).otherwise(F.lit(0))
+    is_fraud_clean = F.when(
+        F.length(F.trim(F.coalesce(F.col("data.is_fraud"), F.lit("")))) > 0,
+        F.trim(F.col("data.is_fraud")),
+    ).otherwise(F.lit(FRAUD_NO_VALUE))
+
+    spark_date_pattern = DATE_FORMAT.replace("%d", "dd").replace("%m", "MM").replace("%Y", "yyyy")
+
+    malformed_json_cond = F.col("data").isNull() | (
+        F.col("data.user").isNull()
+        & F.col("data.card").isNull()
+        & F.col("data.year").isNull()
+        & F.col("data.amount").isNull()
+    )
+    reject_reason = (
+        F.when(malformed_json_cond, F.lit("malformed_json"))
+        .when(tx_date.isNull(), F.lit("invalid_date"))
+        .when(amount_usd.isNull(), F.lit("invalid_amount"))
+        .when(~valid_time_cond | valid_time_cond.isNull(), F.lit("invalid_time"))
+        .otherwise(F.lit(None).cast("string"))
+    )
+
+    quarantine_df = (
+        with_parsed.withColumn("reject_reason", reject_reason)
+        .filter(F.col("reject_reason").isNotNull())
+        .select(
+            F.date_format(F.current_timestamp(), "yyyy-MM-dd'T'HH:mm:ss'Z'").alias("ingested_at"),
+            F.col("reject_reason"),
+            F.coalesce(F.col("raw_payload"), F.lit("")).alias("raw_payload"),
+        )
+    )
+
+    analytics_df = (
+        with_parsed.filter(
+            F.col("data").isNotNull() & tx_date.isNotNull() & amount_usd.isNotNull() & valid_time_cond
+        )
+        .select(
+            F.concat(F.lit("User"), user_str, F.lit("_Card"), card_str).alias("credit_card"),
+            F.date_format(tx_date, spark_date_pattern).alias("transaction_date"),
+            transaction_time.alias("transaction_time"),
+            F.coalesce(F.trim(F.col("data.merchant_name")), F.lit("")).alias("merchant_name"),
+            F.coalesce(F.trim(F.col("data.merchant_city")), F.lit("")).alias("merchant_city"),
+            amount_usd.alias("amount_usd"),
+            rate_col.alias("exchange_rate"),
+            amount_vnd.alias("amount_vnd"),
+            user_str.cast("int").alias("user_id"),
+            card_str.cast("int").alias("card_id"),
+            year_int.alias("year"),
+            month_int.alias("month"),
+            day_int.alias("day"),
+            hour_int.alias("hour"),
+            day_of_week.alias("day_of_week"),
+            is_weekend.alias("is_weekend"),
+            F.coalesce(F.trim(F.col("data.use_chip")), F.lit("")).alias("use_chip"),
+            F.coalesce(F.trim(F.col("data.merchant_state")), F.lit("")).alias("merchant_state"),
+            F.coalesce(F.trim(F.col("data.mcc")), F.lit("")).alias("mcc"),
+            errors_clean.alias("errors"),
+            has_error.alias("has_error"),
+            is_fraud_clean.alias("is_fraud"),
+        )
+        .select(*ANALYTICS_COLUMNS)
+    )
+    return analytics_df, quarantine_df
+
+
 def transform_transactions(parsed_df: DataFrame, exchange_rate: float) -> DataFrame:
-    """
-    Chuẩn hóa dữ liệu thô từ Kafka thành đầy đủ các cột của `ANALYTICS_COLUMNS`
-    (bao gồm toàn bộ 8 cột đầu tiên của `VALID_COLUMNS`).
-    """
+    """Giữ hàm tương thích ngược cho các unit test gọi trực tiếp trên DataFrame đã parse JSON."""
     user_str = F.trim(F.col("user"))
     card_str = F.trim(F.col("card"))
     year_int = F.trim(F.col("year")).cast("int")
@@ -331,8 +449,8 @@ def main() -> None:
 
     valid_output_uri = f"{HDFS_DEFAULT_FS}{HDFS_VALID_STREAM_DIR}"
     analytics_output_uri = f"{HDFS_DEFAULT_FS}{HDFS_ANALYTICS_STREAM_DIR}"
-    valid_checkpoint_uri = f"{HDFS_DEFAULT_FS}{HDFS_CHECKPOINT_VALID_DIR}"
-    analytics_checkpoint_uri = f"{HDFS_DEFAULT_FS}{HDFS_CHECKPOINT_ANALYTICS_DIR}"
+    quarantine_output_uri = f"{HDFS_DEFAULT_FS}{HDFS_QUARANTINE_DIR}"
+    unified_checkpoint_uri = f"{HDFS_DEFAULT_FS}{HDFS_CHECKPOINT_ANALYTICS_DIR}"
 
     fx_cache = DailyFXCache()
     burst_tracker = BurstTransactionTracker(
@@ -343,12 +461,13 @@ def main() -> None:
     # Khởi động trước tỷ giá để log rõ trạng thái ngay khi bật job
     initial_fx = fx_cache.get()
     print(
-        "=== ODAP N11 TV2 — PySpark Structured Streaming ===\n"
+        "=== ODAP N11 TV2 — PySpark Structured Streaming (Single-Pass + Quarantine) ===\n"
         f"  Kafka broker:          {KAFKA_BOOTSTRAP_INTERNAL}\n"
         f"  Kafka topic:           {KAFKA_TOPIC} (startingOffsets={args.starting_offsets})\n"
         f"  HDFS valid sink:       {valid_output_uri} ({len(VALID_COLUMNS)} cols)\n"
         f"  HDFS analytics sink:   {analytics_output_uri} ({len(ANALYTICS_COLUMNS)} cols)\n"
-        f"  Checkpoints:           {valid_checkpoint_uri} | {analytics_checkpoint_uri}\n"
+        f"  HDFS quarantine sink:  {quarantine_output_uri}\n"
+        f"  Unified checkpoint:    {unified_checkpoint_uri}\n"
         f"  Initial FX (USD->VND): {initial_fx['rate']} (source={initial_fx['source']})",
         flush=True,
     )
@@ -365,61 +484,64 @@ def main() -> None:
         .load()
     )
 
-    parsed_df = (
-        raw_kafka_df.select(F.from_json(F.col("value").cast("string"), payload_schema).alias("data"))
-        .filter(F.col("data").isNotNull())
-        .select("data.*")
-    )
-
-    def write_valid_batch(batch_df: DataFrame, batch_id: int) -> None:
+    def process_unified_batch(batch_df: DataFrame, batch_id: int) -> None:
+        """
+        Single-pass foreachBatch: đọc Kafka 1 lần, gọi FX 1 lần, ghi đồng nhất cả
+        `analytics`, `valid` (đã lọc Fraud) và `quarantine` (dòng lỗi) trong cùng 1 micro-batch.
+        """
         if batch_df.isEmpty():
             return
         fx = fx_cache.get()
-        transformed = transform_transactions(batch_df, fx["rate"])
-        valid_df = transformed.filter(F.col("is_fraud") != F.lit(FRAUD_YES_VALUE)).select(*VALID_COLUMNS)
-        if not valid_df.isEmpty():
-            _write_csv_append(valid_df, valid_output_uri)
+        if fx.get("source") == "fallback":
+            print(
+                f"  [FX FALLBACK ALERT] Batch #{batch_id} đang dùng tỷ giá dự phòng tĩnh "
+                f"{fx['rate']} (cả API và Web Scraping đều lỗi).",
+                flush=True,
+            )
 
-    def write_analytics_batch(batch_df: DataFrame, batch_id: int) -> None:
-        if batch_df.isEmpty():
-            return
-        fx = fx_cache.get()
-        analytics_df = transform_transactions(batch_df, fx["rate"]).cache()
+        analytics_df, quarantine_df = transform_and_split_quarantine(batch_df, payload_schema, fx["rate"])
+        analytics_df = analytics_df.cache()
+        quarantine_df = quarantine_df.cache()
         try:
+            quarantined_cnt = quarantine_df.count()
+            if quarantined_cnt > 0:
+                _write_csv_append(quarantine_df, quarantine_output_uri)
+                print(
+                    f"  [DQ QUARANTINE] Batch #{batch_id} đã cách ly {quarantined_cnt} dòng lỗi/JSON hỏng "
+                    f"-> {quarantine_output_uri}",
+                    flush=True,
+                )
+
             if analytics_df.isEmpty():
                 return
+
             _write_csv_append(analytics_df, analytics_output_uri)
+            valid_df = analytics_df.filter(F.col("is_fraud") != F.lit(FRAUD_YES_VALUE)).select(*VALID_COLUMNS)
+            if not valid_df.isEmpty():
+                _write_csv_append(valid_df, valid_output_uri)
             _emit_realtime_alerts(analytics_df, batch_id, fx, burst_tracker)
         finally:
             analytics_df.unpersist()
+            quarantine_df.unpersist()
 
     trigger_interval = f"{args.trigger_seconds} seconds"
 
-    valid_query = (
-        parsed_df.writeStream.queryName("odap_valid_transactions_to_hdfs")
-        .foreachBatch(write_valid_batch)
-        .option("checkpointLocation", valid_checkpoint_uri)
+    unified_query = (
+        raw_kafka_df.writeStream.queryName("odap_unified_transactions_to_hdfs")
+        .foreachBatch(process_unified_batch)
+        .option("checkpointLocation", unified_checkpoint_uri)
         .trigger(processingTime=trigger_interval)
         .start()
     )
 
-    analytics_query = (
-        parsed_df.writeStream.queryName("odap_analytics_transactions_to_hdfs")
-        .foreachBatch(write_analytics_batch)
-        .option("checkpointLocation", analytics_checkpoint_uri)
-        .trigger(processingTime=trigger_interval)
-        .start()
-    )
-
-    print("[READY] Streaming queries started. Waiting for Kafka messages...", flush=True)
+    print("[READY] Streaming query started (single-pass valid + analytics + quarantine). Waiting for Kafka messages...", flush=True)
     try:
-        spark.streams.awaitAnyTermination()
+        unified_query.awaitTermination()
     except KeyboardInterrupt:
-        print("\n[STOP] Received interrupt signal. Stopping streaming queries...", flush=True)
+        print("\n[STOP] Received interrupt signal. Stopping streaming query...", flush=True)
     finally:
-        for q in (valid_query, analytics_query):
-            if q.isActive:
-                q.stop()
+        if unified_query.isActive:
+            unified_query.stop()
         spark.stop()
 
 
